@@ -25,7 +25,7 @@ class StatusNotificationManager(private val context: Context) {
         const val CHANNEL_ACTIVE = "status_active_tasks"
         const val CHANNEL_ALERTS = "status_alerts"
         const val SERVICE_NOTIFICATION_ID = 1001
-        private const val MAX_INBOX_LINES = 6
+        private const val MAX_DISPLAY_ITEMS = 5
     }
 
     private val manager = NotificationManagerCompat.from(context)
@@ -84,7 +84,7 @@ class StatusNotificationManager(private val context: Context) {
         val dedupedRecent = recentHistory
             .filterNot { it.id in activeIds }
             .distinctBy { it.id }
-            .take(MAX_INBOX_LINES)
+            .take(MAX_DISPLAY_ITEMS)
 
         val title: String
         val text: String
@@ -108,41 +108,53 @@ class StatusNotificationManager(private val context: Context) {
                 }
             }
             else -> {
-                title = "StatusPulse Monitor Active"
+                title = "StatusPulse Active"
                 text = "Listening on 127.0.0.1:$port"
             }
         }
 
-        val inboxStyle = NotificationCompat.InboxStyle()
-            .setBigContentTitle(title)
-            .setSummaryText("127.0.0.1:$port • ${activeTasks.size} running, ${dedupedRecent.size} recent")
-
-        val linesAdded = mutableListOf<String>()
-        for (task in activeTasks) {
-            if (linesAdded.size >= MAX_INBOX_LINES) break
-            val pct = task.progress?.let { " ($it%)" } ?: ""
-            val stepPart = task.step.ifBlank { "Running…" }
-            linesAdded += "▶ ${task.title}$pct — $stepPart"
-        }
-        for (task in dedupedRecent) {
-            if (linesAdded.size >= MAX_INBOX_LINES) break
-            val icon = if (task.state == TaskState.SUCCESS) "✓" else "✕"
-            val stepPart = task.step.ifBlank {
-                if (task.state == TaskState.SUCCESS) "Completed" else "Stopped / Error"
+        val bigBody = buildString {
+            var count = 0
+            for (task in activeTasks) {
+                if (count >= MAX_DISPLAY_ITEMS) break
+                if (count > 0) append("\n\n")
+                val pct = task.progress?.let { " ($it%)" } ?: ""
+                val stepPart = task.step.ifBlank { "Running…" }
+                append("▶ ").append(task.title).append(pct).append("\n   ").append(stepPart)
+                count++
             }
-            linesAdded += "$icon ${task.title} — $stepPart"
+            for (task in dedupedRecent) {
+                if (count >= MAX_DISPLAY_ITEMS) break
+                if (count > 0) append("\n\n")
+                val icon = if (task.state == TaskState.SUCCESS) "✓" else "✕"
+                val stepPart = task.step.ifBlank {
+                    if (task.state == TaskState.SUCCESS) "Completed" else "Stopped / Error"
+                }
+                append(icon).append(" ").append(task.title).append("\n   ").append(stepPart)
+                count++
+            }
+            if (count == 0) {
+                append("No active or recent chats yet (port ").append(port).append(")")
+            }
         }
-        if (linesAdded.isEmpty()) {
-            inboxStyle.addLine("No active or recent chats yet")
-        } else {
-            linesAdded.forEach { inboxStyle.addLine(it) }
+
+        val summary = when {
+            activeTasks.isEmpty() && dedupedRecent.isEmpty() -> "127.0.0.1:$port"
+            activeTasks.isNotEmpty() && dedupedRecent.isNotEmpty() -> "${activeTasks.size} running • ${dedupedRecent.size} recent"
+            activeTasks.isNotEmpty() -> "${activeTasks.size} running"
+            else -> "${dedupedRecent.size} recent"
         }
+
+        val bigTextStyle = NotificationCompat.BigTextStyle()
+            .setBigContentTitle(title)
+            .setSummaryText(summary)
+            .bigText(bigBody)
 
         val builder = NotificationCompat.Builder(context, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_pulse)
             .setContentTitle(title)
             .setContentText(text)
-            .setStyle(inboxStyle)
+            .setStyle(bigTextStyle)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)

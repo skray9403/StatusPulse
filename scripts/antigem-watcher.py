@@ -14,12 +14,13 @@ HISTORY_DIR = os.path.expanduser("~/.antigem/memory/history")
 ENDPOINT = os.environ.get("STATUSPULSE_URL", "http://127.0.0.1:8765/event")
 POLL_INTERVAL = 1.5
 ACTIVE_WINDOW_SECS = 600
+IDLE_DONE_SECS = 45
 
 
 def post_event(task_id: str, title: str, status: str, step: str, progress: int | None) -> None:
     body: dict = {
         "id": task_id,
-        "title": title[:80],
+        "title": title[:64],
         "status": status,
         "step": step[:140],
     }
@@ -58,8 +59,10 @@ def load_history_metadata() -> dict[str, tuple[str, str]]:
                 break
 
         for line in lines:
-            # Format: - 2026-11-27 · Antigravity · 2026-11-26_47309c05_slug.md · Chat Title
-            m = re.match(r"^- \S+\s+·\s+[^·]+·\s+\d{4}-\d{2}-\d{2}_([0-9a-fA-F]{8})_[^·]+\s+·\s+(.+)$", line.strip())
+            m = re.match(
+                r"^- \S+\s+·\s+[^·]+·\s+\d{4}-\d{2}-\d{2}_([0-9a-fA-F]{8})_[^·]+\s+·\s+(.+)$",
+                line.strip(),
+            )
             if m:
                 prefix = m.group(1).lower()
                 title = m.group(2).strip()
@@ -89,7 +92,7 @@ def infer_chat_meta_from_transcript(path: str) -> tuple[str, str]:
                 if obj.get("type") == "USER_INPUT" and not chat_title:
                     txt = clean_user_text(obj.get("content", ""))
                     if txt:
-                        chat_title = txt[:42] + ("…" if len(txt) > 42 else "")
+                        chat_title = txt[:28] + ("…" if len(txt) > 28 else "")
                 content = obj.get("content", "")
                 if not project_name and "/files/home/" in content:
                     m = re.search(r"/files/home/([A-Za-z0-9._-]+)", content)
@@ -100,17 +103,23 @@ def infer_chat_meta_from_transcript(path: str) -> tuple[str, str]:
     return project_name, chat_title
 
 
-def summarize_entry(entry: dict, steps_in_turn: int) -> tuple[str, str, int | None]:
+def summarize_entry(entry: dict, steps_in_turn: int) -> tuple[str, str, int | None] | None:
     entry_type = entry.get("type", "")
     raw_status = str(entry.get("status", "")).upper()
     progress = min(92, 15 + steps_in_turn * 12)
+
+    if entry_type == "SYSTEM_MESSAGE":
+        content = str(entry.get("content", "")).lower()
+        if "canceled" in content or "stopped" in content:
+            return "error", "Stopped", progress
+        return None
 
     if raw_status == "ERROR":
         return "error", f"Error in {entry_type or 'step'}", progress
 
     if entry_type == "USER_INPUT":
         txt = clean_user_text(entry.get("content", ""))
-        preview = txt[:60] + ("…" if len(txt) > 60 else "")
+        preview = txt[:55] + ("…" if len(txt) > 55 else "")
         return "running", (f"Request: {preview}" if preview else "Processing request…"), 10
 
     if entry_type == "PLANNER_RESPONSE":
@@ -143,6 +152,8 @@ def main() -> None:
     offsets: dict[str, int] = {}
     turn_start_step: dict[str, int] = {}
     last_sent: dict[str, tuple[str, str, int | None]] = {}
+    last_mtime: dict[str, float] = {}
+    last_title: dict[str, str] = {}
     fallback_meta: dict[str, tuple[str, str]] = {}
     history_meta = load_history_metadata()
     last_history_refresh = time.time()
@@ -180,13 +191,23 @@ def main() -> None:
                 proj = proj or fb_proj or "AntiGem"
                 chat = chat or fb_chat or prefix
 
-            title = f"{proj} · {chat}"
+            short_chat = chat[:26] + ("…" if len(chat) > 26 else "")
+            title = f"{proj} · {short_chat}"
+            last_title[task_id] = title
 
             prev_offset = offsets.get(path, max(0, stat.st_size - 16384))
             if stat.st_size < prev_offset:
                 prev_offset = 0
+
             if stat.st_size == prev_offset:
+                prev = last_sent.get(task_id)
+                if prev and prev[0] == "running" and (now - last_mtime.get(task_id, stat.st_mtime)) > IDLE_DONE_SECS:
+                    sig = ("success", "Completed", 100)
+                    last_sent[task_id] = sig
+                    post_event(task_id, title, *sig)
                 continue
+
+            last_mtime[task_id] = stat.st_mtime
 
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -205,9 +226,10 @@ def main() -> None:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                latest_entry = entry
                 if entry.get("type") == "USER_INPUT":
                     turn_start_step[task_id] = int(entry.get("step_index", 0))
+                if entry.get("type") != "SYSTEM_MESSAGE":
+                    latest_entry = entry
 
             if latest_entry is None:
                 continue
@@ -216,7 +238,15 @@ def main() -> None:
             start_idx = turn_start_step.get(task_id, step_idx)
             steps_in_turn = max(0, step_idx - start_idx)
 
-            status, step, progress = summarize_entry(latest_entry, steps_in_turn)
+            res = summarize_entry(latest_entry, steps_in_turn)
+            if res is None:
+                continue
+            status, step, progress = res
+
+            # If this transcript hasn't been touched recently on initial scan, treat as completed
+            if prev_offset == max(0, stat.st_size - 16384) and (now - stat.st_mtime) > IDLE_DONE_SECS and status == "running":
+                status, step, progress = "success", "Completed", 100
+
             sig = (status, step, progress)
             if last_sent.get(task_id) != sig:
                 last_sent[task_id] = sig
