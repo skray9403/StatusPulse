@@ -21,10 +21,11 @@ class StatusBroadcastReceiver : BroadcastReceiver() {
         val step = intent.getStringExtra("step") ?: ""
         val progress = if (intent.hasExtra("progress")) intent.getIntExtra("progress", -1).takeIf { it >= 0 } else null
 
-        val task = StatusRepository.upsertEvent(id, title, state, step, progress)
+        StatusRepository.upsertEvent(id, title, state, step, progress)
         notificationManager.postTaskNotification(
-            task = task,
-            autoDismissCompleted = StatusRepository.settings.value.autoDismissCompleted,
+            port = StatusRepository.settings.value.port,
+            activeTasks = StatusRepository.activeTasks.value,
+            recentHistory = StatusRepository.history.value,
         )
     }
 }

@@ -191,14 +191,18 @@ fun MainScreen() {
                 },
                 onSendTest = {
                     val notifManager = StatusNotificationManager(context).apply { ensureChannels() }
-                    val testTask = StatusRepository.upsertEvent(
+                    StatusRepository.upsertEvent(
                         id = "test-pulse",
                         title = "Test Task",
                         state = TaskState.RUNNING,
                         step = "Streaming live progress update…",
                         progress = 65,
                     )
-                    notifManager.postTaskNotification(testTask, settings.autoDismissCompleted)
+                    notifManager.postTaskNotification(
+                        port = settings.port,
+                        activeTasks = StatusRepository.activeTasks.value,
+                        recentHistory = StatusRepository.history.value,
+                    )
                     scope.launch { snackbarHostState.showSnackbar("Test notification posted") }
                 },
                 onCopySnippet = { snippet ->

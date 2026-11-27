@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 class StatusMonitorService : Service() {
@@ -59,15 +60,23 @@ class StatusMonitorService : Service() {
         val port = StatusRepository.settings.value.port
         startForeground(
             StatusNotificationManager.SERVICE_NOTIFICATION_ID,
-            notificationManager.buildServiceNotification(port, StatusRepository.activeTasks.value.size),
+            notificationManager.buildServiceNotification(
+                port = port,
+                activeTasks = StatusRepository.activeTasks.value,
+                recentHistory = StatusRepository.history.value,
+            ),
         )
         startServer(port)
 
         serviceScope.launch {
-            StatusRepository.activeTasks.collectLatest { tasks ->
-                val currentPort = StatusRepository.settings.value.port
-                notificationManager.updateServiceNotification(currentPort, tasks.size)
-            }
+            combine(
+                StatusRepository.activeTasks,
+                StatusRepository.history,
+            ) { active, history -> active to history }
+                .collectLatest { (active, history) ->
+                    val currentPort = StatusRepository.settings.value.port
+                    notificationManager.updateServiceNotification(currentPort, active, history)
+                }
         }
     }
 
@@ -83,14 +92,22 @@ class StatusMonitorService : Service() {
             ACTION_RESTART -> {
                 val port = StatusRepository.settings.value.port
                 startServer(port)
-                notificationManager.updateServiceNotification(port, StatusRepository.activeTasks.value.size)
+                notificationManager.updateServiceNotification(
+                    port,
+                    StatusRepository.activeTasks.value,
+                    StatusRepository.history.value,
+                )
             }
 
             ACTION_DISMISS_TASK -> {
                 val taskId = intent.getStringExtra(EXTRA_TASK_ID)
                 if (!taskId.isNullOrBlank()) {
                     StatusRepository.dismissActiveTask(taskId)
-                    notificationManager.cancelTaskNotification(taskId)
+                    notificationManager.updateServiceNotification(
+                        StatusRepository.settings.value.port,
+                        StatusRepository.activeTasks.value,
+                        StatusRepository.history.value,
+                    )
                 }
             }
         }
@@ -101,14 +118,19 @@ class StatusMonitorService : Service() {
         server?.stop()
         server = LocalStatusServer(
             port = port,
-            onTaskUpdated = { task ->
+            onTaskUpdated = {
                 notificationManager.postTaskNotification(
-                    task = task,
-                    autoDismissCompleted = StatusRepository.settings.value.autoDismissCompleted,
+                    port = StatusRepository.settings.value.port,
+                    activeTasks = StatusRepository.activeTasks.value,
+                    recentHistory = StatusRepository.history.value,
                 )
             },
-            onTaskDismissed = { taskId ->
-                notificationManager.cancelTaskNotification(taskId)
+            onTaskDismissed = {
+                notificationManager.updateServiceNotification(
+                    port = StatusRepository.settings.value.port,
+                    activeTasks = StatusRepository.activeTasks.value,
+                    recentHistory = StatusRepository.history.value,
+                )
             },
         ).also { it.start(serviceScope) }
     }

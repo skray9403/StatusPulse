@@ -25,6 +25,7 @@ class StatusNotificationManager(private val context: Context) {
         const val CHANNEL_ACTIVE = "status_active_tasks"
         const val CHANNEL_ALERTS = "status_alerts"
         const val SERVICE_NOTIFICATION_ID = 1001
+        private const val MAX_INBOX_LINES = 6
     }
 
     private val manager = NotificationManagerCompat.from(context)
@@ -34,10 +35,10 @@ class StatusNotificationManager(private val context: Context) {
         val channels = listOf(
             NotificationChannel(
                 CHANNEL_SERVICE,
-                "Monitor Service",
-                NotificationManager.IMPORTANCE_MIN,
+                "Persistent Status Monitor",
+                NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = "Persistent indicator while the local status server is listening"
+                description = "Persistent notification showing currently running and recently completed chats/tasks"
                 setShowBadge(false)
             },
             NotificationChannel(
@@ -59,7 +60,11 @@ class StatusNotificationManager(private val context: Context) {
         sysManager.createNotificationChannels(channels)
     }
 
-    fun buildServiceNotification(port: Int, activeCount: Int): Notification {
+    fun buildServiceNotification(
+        port: Int,
+        activeTasks: List<TaskStatus>,
+        recentHistory: List<TaskStatus>,
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             context,
             0,
@@ -75,91 +80,109 @@ class StatusNotificationManager(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val content = if (activeCount > 0) {
-            "Listening on 127.0.0.1:$port • $activeCount active"
-        } else {
-            "Listening on 127.0.0.1:$port"
+        val activeIds = activeTasks.mapTo(HashSet()) { it.id }
+        val dedupedRecent = recentHistory
+            .filterNot { it.id in activeIds }
+            .distinctBy { it.id }
+            .take(MAX_INBOX_LINES)
+
+        val title: String
+        val text: String
+        when {
+            activeTasks.isNotEmpty() -> {
+                val top = activeTasks.first()
+                val pct = top.progress?.let { " ($it%)" } ?: ""
+                title = if (activeTasks.size == 1) {
+                    "▶ ${top.title}$pct"
+                } else {
+                    "▶ ${activeTasks.size} running • ${top.title}$pct"
+                }
+                text = top.step.ifBlank { "Running…" }
+            }
+            dedupedRecent.isNotEmpty() -> {
+                val latest = dedupedRecent.first()
+                val icon = if (latest.state == TaskState.SUCCESS) "✓" else "✕"
+                title = "$icon ${latest.title}"
+                text = latest.step.ifBlank {
+                    if (latest.state == TaskState.SUCCESS) "Completed" else "Stopped / Error"
+                }
+            }
+            else -> {
+                title = "StatusPulse Monitor Active"
+                text = "Listening on 127.0.0.1:$port"
+            }
         }
 
-        return NotificationCompat.Builder(context, CHANNEL_SERVICE)
+        val inboxStyle = NotificationCompat.InboxStyle()
+            .setBigContentTitle(title)
+            .setSummaryText("127.0.0.1:$port • ${activeTasks.size} running, ${dedupedRecent.size} recent")
+
+        val linesAdded = mutableListOf<String>()
+        for (task in activeTasks) {
+            if (linesAdded.size >= MAX_INBOX_LINES) break
+            val pct = task.progress?.let { " ($it%)" } ?: ""
+            val stepPart = task.step.ifBlank { "Running…" }
+            linesAdded += "▶ ${task.title}$pct — $stepPart"
+        }
+        for (task in dedupedRecent) {
+            if (linesAdded.size >= MAX_INBOX_LINES) break
+            val icon = if (task.state == TaskState.SUCCESS) "✓" else "✕"
+            val stepPart = task.step.ifBlank {
+                if (task.state == TaskState.SUCCESS) "Completed" else "Stopped / Error"
+            }
+            linesAdded += "$icon ${task.title} — $stepPart"
+        }
+        if (linesAdded.isEmpty()) {
+            inboxStyle.addLine("No active or recent chats yet")
+        } else {
+            linesAdded.forEach { inboxStyle.addLine(it) }
+        }
+
+        val builder = NotificationCompat.Builder(context, CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_pulse)
-            .setContentTitle("StatusPulse Monitor Active")
-            .setContentText(content)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(inboxStyle)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(openIntent)
             .addAction(0, "Stop", stopIntent)
-            .build()
-    }
 
-    fun updateServiceNotification(port: Int, activeCount: Int) {
-        if (!canPostNotifications()) return
-        manager.notify(SERVICE_NOTIFICATION_ID, buildServiceNotification(port, activeCount))
-    }
-
-    fun postTaskNotification(task: TaskStatus, autoDismissCompleted: Boolean) {
-        if (!canPostNotifications()) return
-        val notificationId = notificationIdFor(task.id)
-        val openIntent = PendingIntent.getActivity(
-            context,
-            notificationId,
-            Intent(context, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        if (task.state == TaskState.RUNNING) {
-            val dismissIntent = PendingIntent.getService(
-                context,
-                notificationId + 1,
-                Intent(context, StatusMonitorService::class.java).apply {
-                    action = StatusMonitorService.ACTION_DISMISS_TASK
-                    putExtra(StatusMonitorService.EXTRA_TASK_ID, task.id)
-                },
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-
-            val builder = NotificationCompat.Builder(context, CHANNEL_ACTIVE)
-                .setSmallIcon(R.drawable.ic_stat_pulse)
-                .setContentTitle(task.title)
-                .setContentText(task.step.ifBlank { "Running…" })
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setWhen(task.startedAtMillis)
-                .setUsesChronometer(true)
-                .setContentIntent(openIntent)
-                .addAction(0, "Dismiss", dismissIntent)
-
-            if (task.progress != null) {
-                builder.setProgress(100, task.progress.coerceIn(0, 100), false)
+        val topRunning = activeTasks.firstOrNull()
+        if (topRunning != null) {
+            if (topRunning.progress != null) {
+                builder.setProgress(100, topRunning.progress.coerceIn(0, 100), false)
             } else {
                 builder.setProgress(0, 0, true)
             }
-            manager.notify(notificationId, builder.build())
-        } else {
-            if (autoDismissCompleted) {
-                manager.cancel(notificationId)
-                return
-            }
-            val label = if (task.state == TaskState.SUCCESS) "Completed" else "Failed"
-            val summary = task.step.ifBlank { label }
-            val notification = NotificationCompat.Builder(context, CHANNEL_ALERTS)
-                .setSmallIcon(R.drawable.ic_stat_pulse)
-                .setContentTitle("${task.title} • $label")
-                .setContentText(summary)
-                .setAutoCancel(true)
-                .setOngoing(false)
-                .setContentIntent(openIntent)
-                .build()
-            manager.notify(notificationId, notification)
         }
+
+        return builder.build()
+    }
+
+    fun updateServiceNotification(
+        port: Int,
+        activeTasks: List<TaskStatus>,
+        recentHistory: List<TaskStatus>,
+    ) {
+        if (!canPostNotifications()) return
+        manager.notify(
+            SERVICE_NOTIFICATION_ID,
+            buildServiceNotification(port, activeTasks, recentHistory),
+        )
+    }
+
+    fun postTaskNotification(
+        port: Int,
+        activeTasks: List<TaskStatus>,
+        recentHistory: List<TaskStatus>,
+    ) {
+        updateServiceNotification(port, activeTasks, recentHistory)
     }
 
     fun cancelTaskNotification(taskId: String) {
-        manager.cancel(notificationIdFor(taskId))
-    }
-
-    private fun notificationIdFor(taskId: String): Int {
-        return 2000 + (taskId.hashCode() and 0x0FFF_FFFF)
+        manager.cancel(2000 + (taskId.hashCode() and 0x0FFF_FFFF))
     }
 
     private fun canPostNotifications(): Boolean {
